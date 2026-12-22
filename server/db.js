@@ -72,7 +72,10 @@ if (!q("SELECT v FROM settings WHERE k='homies_linked'").get()) {
 addColumns('bookings', [['wake', 'INTEGER'], ['wake_log', 'TEXT'], ['tee_nudged', 'INTEGER DEFAULT 0'],
   // ride: walk | push | cart. price_auto: the total comes from the course's published rates.
   // balance_by: who paid what was left at the course (total minus deposit). wx: last weather alert sent.
-  ['ride', "TEXT DEFAULT 'walk'"], ['price_auto', 'INTEGER DEFAULT 0'], ['balance_by', 'INTEGER'], ['wx', 'TEXT']]);
+  // start_hole: which tee you go off, when someone said so (NULL = worked out from the notes, else 1).
+  ['ride', "TEXT DEFAULT 'walk'"], ['price_auto', 'INTEGER DEFAULT 0'], ['balance_by', 'INTEGER'], ['wx', 'TEXT'], ['start_hole', 'INTEGER']]);
+// finished_at: when someone tapped Finish round. Rounds from before this column existed stay NULL and simply count as over.
+addColumns('rounds', [['finished_at', 'INTEGER']]);
 const json = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
 
 // Courses the two of you have actually played, so the first bookings already know their address
@@ -124,6 +127,7 @@ const bookingRow = (b) => b && ({
   id: b.id, courseId: b.course_id, course: b.course, address: b.address || '', teeAt: b.tee_at, players: b.players, holes: b.holes,
   bookerId: b.booker_id, confirmation: b.confirmation || '', total: b.total, deposit: b.deposit, cancelAt: b.cancel_at,
   notes: b.notes || '', source: b.source || '', status: b.status, createdBy: b.created_by, created: b.created, updated: b.updated,
+  startHole: b.start_hole || (b.holes === 9 && /back 9/i.test(b.notes || '') ? 10 : 1),
   wake: b.wake == null ? null : !!b.wake, ride: b.ride || 'walk', priceAuto: !!b.price_auto, balanceBy: b.balance_by || null,
 });
 const expenseRow = (e) => ({ id: e.id, ts: e.ts, bookingId: e.booking_id, paidBy: e.paid_by, amount: e.amount, category: e.category,
@@ -131,7 +135,14 @@ const expenseRow = (e) => ({ id: e.id, ts: e.ts, bookingId: e.booking_id, paidBy
 const courseRow = (c) => c && ({ id: c.id, name: c.name, address: c.address || '', phone: c.phone || '', cancelHours: c.cancel_hours,
   bookUrl: c.book_url || '', pars: json(c.pars, null), notes: c.notes || '', website: c.website || '', lat: c.lat, lon: c.lon, info: json(c.info, null) });
 
+const ROUND_SQL = "SELECT r.*, json_array_length(c.info, '$.holes') course_holes FROM rounds r LEFT JOIN courses c ON c.id=r.course_id";
+const roundRow = (r) => (r ? { id: r.id, bookingId: r.booking_id, courseId: r.course_id, course: r.course, playedOn: r.played_on, holes: r.holes,
+  startHole: r.start_hole, courseHoles: r.course_holes || null, pars: json(r.pars, []), createdBy: r.created_by, created: r.created, finishedAt: r.finished_at || null,
+  scores: q('SELECT user_id userId, strokes FROM scores WHERE round_id=?').all(r.id).map((s) => ({ userId: s.userId, strokes: json(s.strokes, []) })) } : null);
+
 const api = {
+  // All or nothing: if anything inside fails, none of it is kept.
+  tx(fn) { db.exec('BEGIN'); try { const x = fn(); db.exec('COMMIT'); return x; } catch (e) { db.exec('ROLLBACK'); throw e; } },
   raw: db, dataDir: DATA, hashPassword, checkPassword, pubUser, ownProfile,
   cacheGet: (k) => { const r = q('SELECT v, exp FROM cache WHERE k=?').get(k); return r ? { v: json(r.v, null), exp: r.exp } : null; },
   cacheSet: (k, v, exp) => q('INSERT INTO cache(k,v,exp) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, exp=excluded.exp').run(k, JSON.stringify(v), exp),
@@ -209,6 +220,7 @@ const api = {
       .run(b.courseId, b.course, b.address, b.teeAt, b.players, b.holes, b.bookerId, b.confirmation, b.total, b.deposit, b.cancelAt, b.notes, Date.now(),
         b.cancelReminded ? 1 : 0, b.eveReminded ? 1 : 0, id);
   },
+  setStartHole: (id, h) => q('UPDATE bookings SET start_hole=? WHERE id=?').run(h || null, id),
   setRide: (id, ride) => q('UPDATE bookings SET ride=?, updated=? WHERE id=?').run(ride, Date.now(), id),
   setPrice: (id, total, auto) => q('UPDATE bookings SET total=?, price_auto=? WHERE id=?').run(total, auto ? 1 : 0, id),
   setBalanceBy: (id, uid) => q('UPDATE bookings SET balance_by=? WHERE id=?').run(uid || null, id),
@@ -290,16 +302,14 @@ const api = {
   subCount: (userId) => q('SELECT COUNT(*) c FROM push_subs WHERE user_id=?').get(userId).c,
 
   // ---- scorecards ----
-  rounds(limit = 60) {
-    const rs = q('SELECT * FROM rounds WHERE deleted=0 ORDER BY played_on DESC, id DESC LIMIT ?').all(limit);
-    const sc = q('SELECT round_id r, user_id userId, strokes FROM scores').all();
-    return rs.map((r) => ({ id: r.id, bookingId: r.booking_id, courseId: r.course_id, course: r.course, playedOn: r.played_on, holes: r.holes,
-      startHole: r.start_hole, pars: json(r.pars, []), createdBy: r.created_by,
-      scores: sc.filter((s) => s.r === r.id).map((s) => ({ userId: s.userId, strokes: json(s.strokes, []) })) }));
-  },
-  roundById: (id) => api.rounds(100000).find((r) => r.id === id) || null,
+  // strokes and pars are in playing order; public/holes.js says which hole each one is.
+  rounds: (limit = 60) => q(`${ROUND_SQL} WHERE r.deleted=0 ORDER BY r.played_on DESC, r.id DESC LIMIT ?`).all(limit).map(roundRow),
+  roundById: (id) => roundRow(q(`${ROUND_SQL} WHERE r.deleted=0 AND r.id=?`).get(id)),
+  roundForBooking: (bookingId) => roundRow(q(`${ROUND_SQL} WHERE r.deleted=0 AND r.booking_id=? ORDER BY r.id LIMIT 1`).get(bookingId)),
   addRound: (r) => Number(q('INSERT INTO rounds(booking_id, course_id, course, played_on, holes, start_hole, pars, created_by, created) VALUES(?,?,?,?,?,?,?,?,?)')
     .run(r.bookingId || null, r.courseId || null, r.course, r.playedOn, r.holes, r.startHole, JSON.stringify(r.pars), r.createdBy, Date.now()).lastInsertRowid),
+  setRoundLayout: (id, holes, startHole, pars) => q('UPDATE rounds SET holes=?, start_hole=?, pars=? WHERE id=?').run(holes, startHole, JSON.stringify(pars), id),
+  setRoundFinished: (id, at) => q('UPDATE rounds SET finished_at=? WHERE id=?').run(at, id),
   setRoundPars: (id, pars) => q('UPDATE rounds SET pars=? WHERE id=?').run(JSON.stringify(pars), id),
   setScores: (roundId, userId, strokes) => q(`INSERT INTO scores(round_id, user_id, strokes) VALUES(?,?,?)
     ON CONFLICT(round_id, user_id) DO UPDATE SET strokes=excluded.strokes`).run(roundId, userId, JSON.stringify(strokes)),

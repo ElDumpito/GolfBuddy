@@ -67,7 +67,7 @@ const IMG = 'data:image/jpeg;base64,' + Buffer.from('not really a jpeg').toStrin
   const round = (await call('ck', 'POST', '/api/rounds', { course: 'Rancho Park', holes: 9, startHole: 10, players: [ck.id, mike.id] })).data.round;
   reply = JSON.stringify({ pars: [4, 4, 3, 5, 4, 4, 3, 4, 5, 72], players: [{ name: 'Mike', strokes: [5, 4, 3, 6, 5, 4, 4, 5, 6, 42] }, { name: 'CK', strokes: [4, 'x', 47, 5, 4, null, 3, 4, 5] }, { name: 'TOTAL', strokes: [] }] });
   r = (await call('ck', 'POST', '/api/read', { kind: 'scorecard', image: IMG, roundId: round.id })).data.read;
-  assert.match(sent.body.messages[0].content[1].text, /9 holes starting at hole 10/);
+  assert.match(sent.body.messages[0].content[1].text, /9 holes, played in this order: 10, 11, 12, 13, 14, 15, 16, 17, 18/);
   assert.match(sent.body.messages[0].content[1].text, /CK Nelson, Mike Cunjak/);
   assert.deepStrictEqual(r.pars, [4, 4, 3, 5, 4, 4, 3, 4, 5]);
   assert.strictEqual(r.players.length, 2);

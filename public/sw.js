@@ -1,7 +1,29 @@
-// GolfHomie service worker: shows push notifications and handles taps on them.
-// It does not cache pages, so the app is always the latest version from the server.
-self.addEventListener('install', () => self.skipWaiting());
+// GolfHomie service worker: shows push notifications and handles taps on them, and keeps a copy of
+// the app itself (never your data) so it opens where there's no signal. With signal you always get
+// the latest version from the server; the copy is only used when that doesn't answer.
+const SHELL = 'golfhomie-shell';
+const FILES = ['/', '/style.css', ...['holes', 'core', 'sync', 'home', 'booking', 'round', 'shots', 'game', 'money', 'me', 'main'].map((f) => `/${f}.js`),
+  '/fonts/fraunces.woff2', '/fonts/fraunces-italic.woff2', '/fonts/inter.woff2', '/icons/icon-192.png'];
+// Only real answers from GolfHomie are kept, not the login page in front of it.
+const keep = (r) => r && r.ok && r.type === 'basic' && !r.redirected;
+self.addEventListener('install', (e) => {
+  self.skipWaiting();
+  e.waitUntil(caches.open(SHELL).then((c) => Promise.all(FILES.map((f) => fetch(f, { cache: 'no-cache', credentials: 'include', redirect: 'manual' }).then((r) => (keep(r) ? c.put(f, r) : null)).catch(() => null)))));
+});
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', (e) => {
+  const url = new URL(e.request.url);
+  if (e.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  const name = e.request.mode === 'navigate' && !/^\/(api|cdn-cgi|share)\b|\./.test(url.pathname) ? '/' : url.pathname;
+  if (!FILES.includes(name)) return;
+  e.respondWith((async () => {
+    const c = await caches.open(SHELL), old = await c.match(name);
+    const net = fetch(e.request).then((r) => { if (keep(r)) e.waitUntil(c.put(name, r.clone())); return r; });
+    if (!old) return net;
+    // One bar of signal can hang for a minute; after 5 seconds, open from the copy.
+    return Promise.race([net.then((r) => (r.status >= 500 ? old : r)), new Promise((ok) => setTimeout(() => ok(old), 5000))]).catch(() => old);
+  })());
+});
 
 self.addEventListener('push', (e) => {
   let m = {};

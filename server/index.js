@@ -13,6 +13,8 @@ const { wakeTick, e164, twilioReady, placeCall } = require('./wake');
 const track = require('./track');
 const vision = require('./vision');
 const rates = require('./rates');
+const rounds = require('./rounds');
+const Holes = require('../public/holes');
 const { readEmail } = require('./mail');
 const { placeOf } = require('./brief');
 
@@ -128,6 +130,8 @@ function readBooking(body, prev) {
     b: { course, address: str(body.address, 200), phone: str(body.phone, 30), teeAt, players, holes, bookerId, confirmation: str(body.confirmation, 60),
       total, deposit, cancelHours, cancelAt: teeAt - cancelHours * HOUR, notes: str(body.notes, 2000), source: str(body.source, 30) || 'Manual' },
     roster, ride, balanceBy,
+    // Which tee they go off. Not said: keep what was there, or let the notes decide.
+    startHole: body.startHole === undefined ? prev?.startHole : Holes.validStart(body.startHole) ? Number(body.startHole) : null,
     // An empty total on an L.A. City course is filled in from the published rates (and kept up to date).
     autoPrice: body.total === '' || body.total == null || !!body.autoPrice,
   };
@@ -176,6 +180,7 @@ function syncPrice(id) {
 }
 function afterSave(id, r) {
   db.raw.prepare('UPDATE bookings SET ride=?, balance_by=? WHERE id=?').run(r.ride, r.balanceBy || null, id);
+  if (r.startHole !== undefined) db.setStartHole(id, r.startHole);
   const b = db.bookingById(id);
   if (r.autoPrice && rates.isLaCity(b.course)) db.setPrice(id, b.total, true);
   else if (!r.autoPrice) db.setPrice(id, b.total, false);
@@ -293,7 +298,7 @@ async function reminderTick(now = Date.now(), getWx = forecast) {
   // Fifteen minutes before tee time: "start your scorecard?", for anyone without a card going yet.
   for (const b of db.teeNudgesDue(now)) {
     db.markTeeNudged(b.id);
-    if (now > b.teeAt + 30 * 60000 || db.rounds(500).some((r) => r.bookingId === b.id)) continue;
+    if (now > b.teeAt + 30 * 60000 || db.roundForBooking(b.id)) continue;
     const going = b.roster.filter((r) => r.rsvp !== 'out').map((r) => r.userId);
     await notify(going, { title: `⛳ ${fmtWhen(b.teeAt).split(', ').pop()} at ${b.course}`, body: 'Tap to start the scorecard for the group.', url: `/#/b/${b.id}/score`, tag: `t${b.id}` });
   }
@@ -303,7 +308,7 @@ async function reminderTick(now = Date.now(), getWx = forecast) {
     const exp = Date.parse(`${u.card_exp}T12:00:00-08:00`);
     if (Number.isFinite(exp) && now >= exp - 14 * 24 * HOUR) {
       db.markCardReminded(u.id, u.card_exp);
-      await notify([u.id], { title: '🪪 Player Card renewal', body: `Your L.A. City Player Card ${now > exp ? 'expired' : 'expires'} ${fmtWhen(exp).split(',').slice(0, 2).join(',')}. Renew with any L.A. City starter ($25 a year).`, url: '/#/me', tag: 'card' });
+      await notify([u.id], { title: '🪪 Player Card renewal', body: `Your L.A. City Player Card ${now > exp ? 'expired' : 'expires'} ${fmtWhen(exp).split(',').slice(0, 2).join(',')}. Renew with any L.A. City starter ($25 a year).`, url: '/#/me/golf', tag: 'card' });
     }
   }
 }
@@ -338,17 +343,6 @@ function readExpense(body) {
   return { e: { amount, paidBy, category, description: str(body.description, 120), split, bookingId } };
 }
 
-// ---- scorecards -------------------------------------------------------------
-function coursePars(courseId, holes, startHole) {
-  const c = courseId && db.courseById(courseId);
-  const fromInfo = c?.info?.holes?.map((h) => h.par);
-  if (fromInfo?.length === 9 && holes === 9) return fromInfo;
-  const all = c && Array.isArray(c.pars) && c.pars.length === 18 ? c.pars : fromInfo?.length === 18 ? fromInfo : null;
-  const from = startHole === 10 ? 9 : 0;
-  return Array.from({ length: holes }, (_, i) => (all ? all[from + i] : 4));
-}
-function okStrokes(a, holes) { return Array.isArray(a) && a.length <= holes && a.every((x) => x == null || (Number.isInteger(x) && x >= 1 && x <= 20)); }
-
 // ---- confirmations (pasted, shared or emailed) ------------------------------------
 function readConfirmation(text) {
   const r = parseConfirmation(text, db.courses());
@@ -356,6 +350,7 @@ function readConfirmation(text) {
     const c = db.courseByName(r.course) || db.courseByName(r.course.replace(/\s*\(.*\)\s*$/, ''));
     if (c) { r.address = r.address || c.address; if (r.cancelHours == null) r.cancelHours = c.cancelHours; }
   }
+  if (r.holes === 9 && /back 9/i.test(r.notes || '')) r.startHole = 10;
   if (r.booker) {
     const first = r.booker.toLowerCase().split(/\s+/)[0];
     const u = db.users().find((x) => x.name.toLowerCase() === r.booker.toLowerCase() || x.name.toLowerCase().split(/\s+/)[0] === first || x.username.toLowerCase() === first);
@@ -380,7 +375,7 @@ async function inbound(payload) {
     const code = mail.text.match(/Confirmation code:\s*(\d+)/i)?.[1] || mail.subject.match(/#(\d+)/)?.[1] || null;
     const link = mail.text.match(/https:\/\/mail[^\s]*google\.com\/mail\/[^\s]+/i)?.[0] || null;
     db.setSetting('gmail_confirm', JSON.stringify({ at: Date.now(), code, link, for: mail.subject }));
-    await notify(users.filter((u) => u.is_admin).map((u) => u.id), { title: '📬 Gmail forwarding code', body: code ? `Code ${code}: type it into Gmail's forwarding settings.` : 'Open Me › Admin to finish.', url: '/#/me', tag: 'gmail' });
+    await notify(users.filter((u) => u.is_admin).map((u) => u.id), { title: '📬 Gmail forwarding code', body: code ? `Code ${code}: type it into Gmail's forwarding settings.` : 'Open Me › Admin to finish.', url: '/#/me/admin', tag: 'gmail' });
     return { result: 'gmail confirmation', code };
   }
   const r = readConfirmation(`${mail.subject}\n${mail.text}`);
@@ -458,7 +453,7 @@ async function api(req, res, url, me) {
   const p = url.pathname, m = req.method;
   const seg = p.split('/').filter(Boolean); // ['api', thing, id, action]
   const id = Number(seg[2]);
-  const big = /^\/api\/shots\/\d+\/photo$/.test(p) || p === '/api/read';
+  const big = /^\/api\/shots\/[\w-]+\/photo$/.test(p) || p === '/api/read';
   const body = m === 'GET' || m === 'DELETE' ? {} : await readJson(req, big ? 6e6 : 200000);
   const bad = (msg, code = 400) => send(res, code, { error: msg });
 
@@ -475,7 +470,7 @@ async function api(req, res, url, me) {
       if (!u) return bad('That code didn’t match anyone. Ask them to show it again.', 404);
       if (u.id === me.id) return bad('That’s your own code');
       const added = db.link(me.id, u.id);
-      if (added) notify([u.id], { title: `🤝 ${firstName(me.id)} is your Homie now`, body: 'You can add each other to tee times and scorecards.', url: '/#/me', tag: `h${me.id}` });
+      if (added) notify([u.id], { title: `🤝 ${firstName(me.id)} is your Homie now`, body: 'You can add each other to tee times and scorecards.', url: '/#/me/homies', tag: `h${me.id}` });
       return send(res, 200, { homie: db.pubUser(u), added });
     }
     if (m === 'DELETE' && seg[2]) { db.unlink(me.id, Number(seg[2])); return send(res, 200, { ok: true }); }
@@ -492,8 +487,9 @@ async function api(req, res, url, me) {
     db.setTheme(me.id, body.theme); return send(res, 200, { ok: true });
   }
   if (p === '/api/me' && m === 'POST') {
-    const name = str(body.name, 30) || me.username;
-    const venmo = str(body.venmo, 40).replace(/^@/, '');
+    // Each part of Me saves on its own, so only what was sent changes.
+    const name = 'name' in body ? str(body.name, 30) || me.username : me.name;
+    const venmo = 'venmo' in body ? str(body.venmo, 40).replace(/^@/, '') : me.venmo || '';
     if (venmo && !/^[A-Za-z0-9_-]{2,40}$/.test(venmo)) return bad('Venmo usernames are letters, numbers, - and _');
     db.setProfile(me.id, name, venmo);
     if ('home' in body || 'phone' in body) {
@@ -554,7 +550,7 @@ async function api(req, res, url, me) {
     if (kind === 'scorecard') {
       const r = db.roundById(Number(body.roundId));
       if (!r || !onRound(r, me.id)) return bad('That scorecard no longer exists', 404);
-      hint = { holes: r.holes, start: r.startHole, players: r.scores.map((x) => db.userById(x.userId)?.name).filter(Boolean) };
+      hint = { holes: r.holes, start: r.startHole, list: Holes.holesOf(r), players: r.scores.map((x) => db.userById(x.userId)?.name).filter(Boolean) };
     } else if (kind === 'receipt') hint = { categories: CATEGORIES.filter((c) => c !== 'Deposit') };
     else if (kind === 'gear') hint = { kinds: track.KINDS };
     try {
@@ -697,46 +693,8 @@ async function api(req, res, url, me) {
   }
 
   if (seg[1] === 'rounds') {
-    if (m === 'POST' && seg.length === 2) {
-      const b = body.bookingId ? db.bookingById(Number(body.bookingId)) : null;
-      const course = str(body.course, 80) || b?.course;
-      if (!course) return bad('Which course?');
-      const c = db.courseByName(course) || db.courseById(b?.courseId);
-      const holes = Number(body.holes) === 9 ? 9 : 18;
-      const startHole = holes === 9 && Number(body.startHole) === 10 ? 10 : 1;
-      const known = new Set(userIds());
-      const players = [...new Set((body.players || []).map(Number))].filter((x) => known.has(x));
-      if (!players.length) return bad('Who is playing?');
-      const rid = db.addRound({ bookingId: b?.id, courseId: c?.id, course: c?.name || course, playedOn: Number(body.playedOn) || b?.teeAt || Date.now(), holes, startHole,
-        pars: coursePars(c?.id, holes, startHole), createdBy: me.id });
-      for (const u of players) db.setScores(rid, u, []);
-      return send(res, 200, { round: db.roundById(rid) });
-    }
-    const r = db.roundById(id);
-    if (!r) return bad('That scorecard no longer exists', 404);
-    if (m === 'GET') return send(res, 200, { round: r });
-    if (m === 'PUT') {
-      if (body.pars) {
-        if (!Array.isArray(body.pars) || body.pars.length !== r.holes || !body.pars.every((x) => [3, 4, 5, 6].includes(Number(x)))) return bad('Pars must be 3 to 6');
-        const pars = body.pars.map(Number);
-        db.setRoundPars(id, pars);
-        // Remember the pars on the course so the next card there starts right.
-        const c = r.courseId && db.courseById(r.courseId);
-        if (c) {
-          const all = Array.isArray(c.pars) && c.pars.length === 18 ? [...c.pars] : Array(18).fill(4);
-          pars.forEach((x, i) => { all[(r.startHole === 10 ? 9 : 0) + i] = x; });
-          db.saveCourse({ ...c, pars: all });
-        }
-      }
-      for (const [uid, strokes] of Object.entries(body.scores || {})) {
-        const u = Number(uid);
-        if (!r.scores.some((s) => s.userId === u) && !db.userById(u)) continue;
-        if (!okStrokes(strokes, r.holes)) return bad('Scores must be whole numbers 1 to 20');
-        db.setScores(id, u, strokes);
-      }
-      return send(res, 200, { round: db.roundById(id) });
-    }
-    if (m === 'DELETE') { db.deleteRound(id); return send(res, 200, { ok: true }); }
+    const done = rounds.handle(m, seg, body, me, { ok: (x) => send(res, 200, x), bad });
+    if (done !== false) return;
   }
 
   if (seg[1] === 'push') {

@@ -6,6 +6,7 @@
   "main": "server/index.js",
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server/index.js",
-    "test": "node test/parse.js && node test/push.js && node --disable-warning=ExperimentalWarning test/e2e.js && node --disable-warning=ExperimentalWarning test/v2.js && node --disable-warning=ExperimentalWarning test/v3.js && node --disable-warning=ExperimentalWarning test/v4.js && node --disable-warning=ExperimentalWarning test/v5.js && node --disable-warning=ExperimentalWarning test/v6.js && node --disable-warning=ExperimentalWarning test/v7.js"
+    "test": "node test/parse.js && node test/push.js && node --disable-warning=ExperimentalWarning test/e2e.js && node --disable-warning=ExperimentalWarning test/v2.js && node --disable-warning=ExperimentalWarning test/v3.js && node --disable-warning=ExperimentalWarning test/v4.js && node --disable-warning=ExperimentalWarning test/v5.js && node --disable-warning=ExperimentalWarning test/v6.js && node --disable-warning=ExperimentalWarning test/v7.js && node --disable-warning=ExperimentalWarning test/v8.js",
+    "test:ui": "node --disable-warning=ExperimentalWarning test/ui.js"
   }
 }

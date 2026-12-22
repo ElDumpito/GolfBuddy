@@ -9,11 +9,11 @@ const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
 const ready = () => !!svc.key('anthropic_key');
 
 const ASK = {
-  scorecard: (h) => `This is a photo of a golf scorecard filled in by hand. The round is ${h.holes} holes starting at hole ${h.start}.
+  scorecard: (h) => `This is a photo of a golf scorecard filled in by hand. The round is ${h.holes} holes, played in this order: ${(h.list || Array.from({ length: h.holes }, (_, i) => (h.start || 1) + i)).join(', ')}.
 The players we expect are: ${h.players.join(', ') || 'unknown'}. Read each player's row of scores.
 Answer with JSON only, no other text:
-{"pars":[par for each of the ${h.holes} holes in order, or null if not printed],
- "players":[{"name":"the name as written","strokes":[strokes for each of the ${h.holes} holes in order, null where blank or unreadable]}]}
+{"pars":[par for each of the ${h.holes} holes in that order, or null if not printed],
+ "players":[{"name":"the name as written","strokes":[strokes for each of the ${h.holes} holes in that order, null where blank or unreadable]}]}
 Leave out total columns (OUT, IN, TOT, HCP, NET). Use null rather than guessing a number you can't read.`,
   receipt: (h) => `This is a photo of a receipt from a golf outing. Answer with JSON only, no other text:
 {"merchant":"store or course name","total":total paid in dollars as a number (including tax and tip),"date":"YYYY-MM-DD or null",

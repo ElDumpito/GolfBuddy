@@ -5,7 +5,22 @@ Shared tee times, who-owes-who and scorecards for a couple of golf buddies. One 
 - **Tee times.** Paste or share a confirmation email and the form fills itself in. It reads L.A. City Golf (teetimeinfo/EZLinks), GolfNow-powered courses (e.g. Los Verdes) and foreUP courses (e.g. Soule Park), and makes a best guess at anything else. Each tee time has Directions (Google Maps), Add to Google Calendar, Call course, and an I'm in / Can't make it answer.
 - **Push notifications** (real Web Push, no extra app): a new or changed tee time, someone dropping out, "⏰ Last call to cancel, still in?" `REMIND_HOURS` (default 12) before free cancellation ends, "Tomorrow: …" at 6 pm the evening before, and new expenses and settle-ups. The "still in?" notification has ✅/❌ buttons that answer without opening the app.
 - **Money.** The booker's deposit becomes a ledger line split among the people on the tee time, and it follows the booking if you edit it. Add green fees paid at the course, food, pro shop, range, anything, split evenly, all for one person, or by amount. "Pay with Venmo" opens Venmo with the amount and note filled in (Venmo's official payment links); then tap *Mark paid*, since the app cannot see Venmo.
-- **Scorecards.** Hole by hole with big −/+ buttons, front/back 9 or 18, pars remembered per course, a full card with Out/In/Total, and head-to-head records. GHIN does not let personal apps post scores, so there is a *Copy my scores* button and a link to GHIN.
+- **Scorecards.** Hole by hole, one tap on the number you shot, starting on any hole, pars remembered per course, a full card with Out/In/Total, and head-to-head records. GHIN does not let personal apps post scores, so there is a *Copy my scores* button and a link to GHIN.
+
+## Where things are
+
+Five tabs: **Tee times**, **My game** (past rounds, my numbers, my bag, ranges), **Play**, **Money**, **Me**. Play is the
+round you're on, or the start screen if there isn't one. A tee time coming up also has *Start the round* on it.
+
+- **One screen per round.** Score, Shots and Card share the same current hole. On an unfolded phone Score and Shots sit side by side.
+- **Any starting hole.** Front 9, back 9, or 18 from any tee. The hole number on screen is always the hole on the course.
+  A card on the wrong holes can be moved: open the round › ⋯ › change the holes. Scores, shots and pars move with it.
+- **No signal.** Scores and shots are kept on the phone and sent when there's signal again, and the app reopens where you
+  were. Starting a new round still needs signal.
+- **GPS suggests, you decide.** If you seem to be on another hole's tee, a bar offers to switch. It never switches by itself.
+
+The web app is plain scripts, no build step: `holes` (which hole is which, shared with the server), `core` (helpers, tabs),
+`sync` (saved state and unsent scores), `home`, `booking`, `round`, `shots`, `game`, `money`, `me`, `main` (routes and taps).
 
 ## Install on the NAS (Container Station only, same pattern as StashHouse Poker)
 
@@ -31,7 +46,8 @@ On each phone: open the site in Chrome › ⋮ › **Add to Home screen / Instal
 ## Tests
 
 ```
-npm test   # confirmation reader on real (anonymised) emails, Web Push encryption + VAPID, and a full server run
+npm test          # confirmation reader on real (anonymised) emails, Web Push encryption + VAPID, and a full server run
+npm run test:ui   # plays a round in a real browser, bad signal included (needs Playwright)
 ```
 
 ## Version 2: Round Brief, wake-up calls, shot tracking, your bag
@@ -53,9 +69,9 @@ before 8 a.m., switchable per tee time. The call comes 30 minutes before leave-b
 says when to leave, rings again 5 minutes later if unanswered, and tells the others if both go unanswered. No webhook: the
 server asks Twilio how the call went, so nothing has to get through Cloudflare Access.
 
-**Shot tracking** (Scorecard › Shots): stand by your ball, pick the club, tap Mark. Live yards to the green and since the last
-shot, an auto hole switch, photos stamped with time, GPS and distances, and per-club averages and left/right misses under
-Rounds › Your game. Hole layouts come from OpenStreetMap where the course is mapped, otherwise they're learned from your first
+**Shot tracking** (Play › Shots): stand by your ball, pick the club, tap Mark. Live yards to the green and since the last
+shot, photos stamped with time, GPS and distances, and per-club averages and left/right misses under
+My game › My numbers. Hole layouts come from OpenStreetMap where the course is mapped, otherwise they're learned from your first
 tee shot and "In the hole" tap on each hole.
 
 **Your bag**: clubs, balls, gloves, shoes; barcode scan (Chrome's built-in reader) or name search (UPCitemdb, free tier), and
@@ -71,7 +87,7 @@ the brand's support phone and site for warranty questions.
 - **Deposit and the rest**: the booker's deposit counts toward the total. "At the course: … Not yet / CK paid / Mike paid"
   on a tee time (or "The rest, paid at the course by" when entering one) adds one ledger line for the total minus the
   deposit, split evenly, and keeps it in step with the total.
-- **Player Card**: Me › L.A. City Player Card. Number and renewal date are only shown to their owner; a push two weeks
+- **Player Card**: Me › Handicap, tees & Player Card. Number and renewal date are only shown to their owner; a push two weeks
   before renewal.
 - **Weather alerts**: every 30 minutes for tee times in the next 5 days. One alert when the forecast turns bad (40%+ rain
   or 20+ mph wind), one when it clears (under 25% and 15 mph). The cancellation-deadline and night-before reminders
@@ -90,7 +106,7 @@ One-time setup:
    policy **Bypass / Everyone**. (The key is what protects this path.)
 5. Gmail › Settings › Forwarding › Add `bookings@juno.nexus`. Gmail's code shows up in GolfHomie (push + Admin). Then a filter:
    `from:(alerts@teetimeinfo.com OR golfnow.com OR foreup)` › Forward to `bookings@juno.nexus`.
-6. Each person puts the Gmail they forward from in Me, so their tee times are filed under them.
+6. Each person puts the Gmail they forward from in Me › Account, so their tee times are filed under them.
 
 ## Homies
 

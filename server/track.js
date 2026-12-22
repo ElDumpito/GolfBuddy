@@ -12,6 +12,7 @@ const path = require('path');
 const db = require('./db');
 const svc = require('./services');
 const { yards, bearing } = require('./geo');
+const Holes = require('../public/holes');
 const BRANDS = require('./brands.json');
 
 const raw = db.raw;
@@ -26,6 +27,11 @@ CREATE TABLE IF NOT EXISTS gear (id INTEGER PRIMARY KEY, user_id INTEGER, kind T
   const have = new Set(raw.prepare('PRAGMA table_info(scores)').all().map((c) => c.name));
   if (!have.has('gear')) raw.exec('ALTER TABLE scores ADD COLUMN gear TEXT');
 }
+{ // cid: the phone's own name for a mark, so one sent twice over a bad signal is only kept once
+  const have = new Set(raw.prepare('PRAGMA table_info(shots)').all().map((c) => c.name));
+  if (!have.has('cid')) raw.exec('ALTER TABLE shots ADD COLUMN cid TEXT');
+  raw.exec('CREATE INDEX IF NOT EXISTS shots_cid ON shots(user_id, cid)');
+}
 const q = (sql) => raw.prepare(sql);
 const json = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
 const PHOTOS = path.join(db.dataDir, 'photos');
@@ -34,7 +40,7 @@ fs.mkdirSync(PHOTOS, { recursive: true });
 const KINDS = ['driver', 'wood', 'hybrid', 'iron', 'wedge', 'putter', 'ball', 'glove', 'shoes', 'bag', 'other'];
 const DEFAULT_CLUBS = ['Dr', '3W', '5W', '4H', '4i', '5i', '6i', '7i', '8i', '9i', 'PW', 'GW', 'SW', 'LW', 'Pt'];
 
-const shotRow = (s) => ({ id: s.id, roundId: s.round_id, userId: s.user_id, hole: s.hole, seq: s.seq, kind: s.kind, lat: s.lat, lon: s.lon, acc: s.acc, club: s.club || '',
+const shotRow = (s) => ({ id: s.id, cid: s.cid || null, roundId: s.round_id, userId: s.user_id, hole: s.hole, seq: s.seq, kind: s.kind, lat: s.lat, lon: s.lon, acc: s.acc, club: s.club || '',
   heading: s.heading, ts: s.ts, photo: !!s.photo, note: s.note || '' });
 const gearRow = (g) => ({ id: g.id, kind: g.kind, brand: g.brand || '', model: g.model || '', detail: g.detail || '', upc: g.upc || '', notes: g.notes || '', added: g.added, retired: !!g.retired });
 
@@ -45,12 +51,32 @@ function holesFor(courseId) {
 }
 function learn(courseId, hole, which, p) {
   if (!courseId) return;
+  hole = Holes.groundHole({ courseHoles: db.courseById(courseId)?.info?.holes?.length }, hole);
   const cur = q('SELECT * FROM holes WHERE course_id=? AND hole=?').get(courseId, hole);
   if (cur?.source === 'osm' && cur[`${which}_lat`] != null) return; // mapped data wins over one person's tap
   if (cur && cur[`${which}_lat`] != null) return;                     // first one learned is kept
   q(`INSERT INTO holes(course_id, hole, ${which}_lat, ${which}_lon, source) VALUES(?,?,?,?,?)
      ON CONFLICT(course_id, hole) DO UPDATE SET ${which}_lat=excluded.${which}_lat, ${which}_lon=excluded.${which}_lon, source=COALESCE(holes.source, excluded.source)`)
     .run(courseId, hole, p.lat, p.lon, 'you');
+}
+
+const GOOD_FIX = 25; // yards: only a mark this accurate teaches the app where a tee or green is
+function learnFrom(courseId, hole, seq, kind, p) {
+  if ((p.acc ?? 99) > GOOD_FIX) return;
+  if (kind === 'pin') learn(courseId, hole, 'green', p); else if (seq === 1) learn(courseId, hole, 'tee', p);
+}
+const trackedHoles = (roundId) => q('SELECT DISTINCT hole FROM shots WHERE round_id=? AND deleted=0').all(roundId).map((x) => x.hole);
+// A card that was labelled with the wrong holes: move its shots to the right ones, and unlearn any
+// tee or green the app picked up from them under the wrong hole number.
+function moveShots(round, newHole) {
+  const rows = q('SELECT * FROM shots WHERE round_id=? AND deleted=0 ORDER BY user_id, hole, seq').all(round.id);
+  for (const s of rows) {
+    const h = Holes.groundHole(round, s.hole);
+    for (const which of ['tee', 'green']) q(`UPDATE holes SET ${which}_lat=NULL, ${which}_lon=NULL WHERE course_id=? AND hole=? AND source='you' AND ${which}_lat=? AND ${which}_lon=?`).run(round.courseId, h, s.lat, s.lon);
+  }
+  q("DELETE FROM holes WHERE course_id=? AND source='you' AND tee_lat IS NULL AND green_lat IS NULL").run(round.courseId);
+  for (const s of rows) q('UPDATE shots SET hole=? WHERE id=?').run(newHole(s.hole), s.id);
+  for (const s of rows) learnFrom(round.courseId, newHole(s.hole), s.seq, s.kind, s);
 }
 
 // Is a point inside a closed ring of {lat, lon}? (ray casting)
@@ -106,19 +132,25 @@ async function fetchOsmHoles(course) {
   }
   throw lastErr;
 }
-// Look the course up on OpenStreetMap once a week at most; anything found replaces learned taps.
+// Look the course up on OpenStreetMap once a week at most (an hour after a failed try); anything
+// found replaces learned taps. This can take a minute, so a round never waits for it.
+const WEEK = 7 * 86400000, looking = new Map();
+const osmDue = (courseId) => Date.now() - Number(db.getSetting(`osm:${courseId}`) || 0) > WEEK;
+function lookUpHoles(courseId) {
+  if (!looking.has(courseId)) looking.set(courseId, ensureHoles(courseId).finally(() => looking.delete(courseId)));
+  return looking.get(courseId);
+}
 async function ensureHoles(courseId) {
   const c = db.courseById(courseId);
   if (!c) return [];
-  const tried = Number(db.getSetting(`osm:${courseId}`) || 0);
-  if (Date.now() - tried > 7 * 86400000) {
+  if (osmDue(courseId)) {
     db.setSetting(`osm:${courseId}`, Date.now());
     try {
       const found = await fetchOsmHoles(c);
       const ins = q(`INSERT INTO holes(course_id, hole, tee_lat, tee_lon, green_lat, green_lon, source) VALUES(?,?,?,?,?,?,'osm')
         ON CONFLICT(course_id, hole) DO UPDATE SET tee_lat=excluded.tee_lat, tee_lon=excluded.tee_lon, green_lat=excluded.green_lat, green_lon=excluded.green_lon, source='osm'`);
       for (const h of found) ins.run(courseId, h.ref, h.tee.lat, h.tee.lon, h.green.lat, h.green.lon);
-    } catch (e) { console.warn('hole layouts:', e.message); }
+    } catch (e) { db.setSetting(`osm:${courseId}`, Date.now() - WEEK + 3600000); console.warn('hole layouts:', e.message); }
   }
   return holesFor(courseId);
 }
@@ -155,7 +187,7 @@ function myShots(userId) {
 // Per-club averages across every tracked round.
 function clubStats(userId) {
   const rows = myShots(userId);
-  const greens = new Map();
+  const greens = new Map(), sizes = new Map();
   const groups = new Map();
   for (const s of rows) {
     const k = `${s.round_id}:${s.hole}`;
@@ -166,8 +198,8 @@ function clubStats(userId) {
   let putts = 0, holesTracked = 0;
   for (const g of groups.values()) {
     holesTracked++;
-    if (!greens.has(g.cid)) greens.set(g.cid, new Map(holesFor(g.cid).map((h) => [h.hole, h.green])));
-    for (const m of measureHole(g.pts, greens.get(g.cid).get(g.hole))) {
+    if (!greens.has(g.cid)) sizes.set(g.cid, db.courseById(g.cid)?.info?.holes?.length), greens.set(g.cid, new Map(holesFor(g.cid).map((h) => [h.hole, h.green])));
+    for (const m of measureHole(g.pts, greens.get(g.cid).get(Holes.groundHole({ courseHoles: sizes.get(g.cid) }, g.hole)))) {
       if (/^p(t|utt)/i.test(m.club)) { putts++; continue; }
       if (m.yards == null || !m.club) continue;
       const c = by.get(m.club) || { club: m.club, n: 0, sum: 0, max: 0, all: [], left: 0, right: 0, straight: 0, off: [] };
@@ -189,18 +221,22 @@ function clubStats(userId) {
 // Scores from every past round there, your drives (length and miss), and the shot points themselves
 // so they can be drawn faintly on the map. Only your own rounds; the round you're playing is left out.
 function holeHistory(userId, courseId, hole, skipRoundId) {
-  const rounds = db.rounds(1000).filter((r) => r.courseId === courseId && r.id !== skipRoundId && hole >= r.startHole && hole < r.startHole + r.holes);
+  const course = { courseHoles: db.courseById(courseId)?.info?.holes?.length };
+  hole = Holes.groundHole(course, hole);
   const scores = [];
-  for (const r of rounds) {
-    const s = r.scores.find((x) => x.userId === userId)?.strokes?.[hole - r.startHole];
-    if (s) scores.push({ s, par: r.pars[hole - r.startHole], at: r.playedOn });
+  for (const r of db.rounds(1000).filter((x) => x.courseId === courseId && x.id !== skipRoundId)) {
+    const mine = r.scores.find((x) => x.userId === userId)?.strokes || [];
+    Holes.holesOf(r).forEach((h, i) => { if (mine[i] && Holes.groundHole(r, h) === hole) scores.push({ s: mine[i], par: r.pars[i], at: r.playedOn }); });
   }
+  scores.sort((a, b) => a.at - b.at);
   const green = holesFor(courseId).find((h) => h.hole === hole)?.green || null;
   const byRound = new Map();
-  for (const row of q("SELECT s.* FROM shots s JOIN rounds r ON r.id=s.round_id WHERE s.user_id=? AND r.course_id=? AND s.hole=? AND s.deleted=0 AND r.deleted=0 AND s.round_id<>? ORDER BY s.round_id, s.seq")
-    .all(userId, courseId, hole, skipRoundId || 0)) {
-    if (!byRound.has(row.round_id)) byRound.set(row.round_id, []);
-    byRound.get(row.round_id).push(shotRow(row));
+  for (const row of q("SELECT s.* FROM shots s JOIN rounds r ON r.id=s.round_id WHERE s.user_id=? AND r.course_id=? AND s.deleted=0 AND r.deleted=0 AND s.round_id<>? ORDER BY s.round_id, s.hole, s.seq")
+    .all(userId, courseId, skipRoundId || 0)) {
+    if (Holes.groundHole(course, row.hole) !== hole) continue;
+    const k = `${row.round_id}:${row.hole}`;
+    if (!byRound.has(k)) byRound.set(k, []);
+    byRound.get(k).push(shotRow(row));
   }
   const drives = [];
   for (const pts of byRound.values()) { const m = measureHole(pts, green)[0]; if (m?.yards != null && m.yards > 120) drives.push(m); }
@@ -248,30 +284,33 @@ async function handle(req, res, url, me, body, { send, bad, readBody }) {
     const r = db.roundById(id);
     if (!r) return bad('That scorecard no longer exists', 404);
     if (m === 'GET') {
-      const holes = r.courseId ? await ensureHoles(r.courseId) : [];
+      const mapping = !!r.courseId && (looking.has(r.courseId) || osmDue(r.courseId));
+      if (mapping) lookUpHoles(r.courseId).catch(() => {});
+      const holes = r.courseId ? holesFor(r.courseId) : [];
       const shots = q('SELECT * FROM shots WHERE round_id=? AND deleted=0 ORDER BY user_id, hole, seq').all(id).map(shotRow);
       const gear = Object.fromEntries(q('SELECT user_id, gear FROM scores WHERE round_id=?').all(id).map((s) => [s.user_id, json(s.gear, {})]));
-      return send(res, 200, { holes, shots, gear });
+      return send(res, 200, { holes, shots, gear, mapping });
     }
     if (m === 'POST') {
-      const hole = Math.round(Number(body.hole));
-      if (!(hole >= 1 && hole <= 18)) return bad('Which hole?');
+      const hole = Math.round(Number(body.hole)), k = Holes.indexOf(r, hole);
+      if (k < 0) return bad(`Hole ${hole} isn’t on this card`);
+      const cid = String(body.cid || '').slice(0, 40) || null;
+      const again = cid && q('SELECT * FROM shots WHERE user_id=? AND cid=?').get(me.id, cid);
+      if (again) return send(res, 200, { shot: shotRow(again), round: r });
       const lat = Number(body.lat), lon = Number(body.lon);
       if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180) || (!lat && !lon)) return bad('No GPS position yet');
       const kind = body.kind === 'pin' ? 'pin' : 'shot';
       const seq = (q('SELECT MAX(seq) m FROM shots WHERE round_id=? AND user_id=? AND hole=? AND deleted=0').get(id, me.id, hole).m || 0) + 1;
       if (kind === 'pin') q("UPDATE shots SET deleted=1 WHERE round_id=? AND user_id=? AND hole=? AND kind='pin'").run(id, me.id, hole);
-      const sid = Number(q('INSERT INTO shots(round_id, user_id, hole, seq, kind, lat, lon, acc, club, heading, ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
-        .run(id, me.id, hole, seq, kind, lat, lon, num(body.acc), String(body.club || '').slice(0, 12), num(body.heading), Number(body.ts) || Date.now()).lastInsertRowid);
-      if (seq === 1 && kind === 'shot' && (num(body.acc) ?? 99) <= 25) learn(r.courseId, hole, 'tee', { lat, lon });
-      if (kind === 'pin' && (num(body.acc) ?? 99) <= 25) learn(r.courseId, hole, 'green', { lat, lon });
+      const sid = Number(q('INSERT INTO shots(round_id, user_id, hole, seq, kind, lat, lon, acc, club, heading, ts, cid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, me.id, hole, seq, kind, lat, lon, num(body.acc), String(body.club || '').slice(0, 12), num(body.heading), Number(body.ts) || Date.now(), cid).lastInsertRowid);
+      learnFrom(r.courseId, hole, seq, kind, { lat, lon, acc: num(body.acc) });
       // Holing out fills in the scorecard: every marked shot is a stroke, plus any putts after the last mark.
       let round;
       if (kind === 'pin' && body.putts != null) {
         const putts = Math.max(0, Math.min(6, Math.round(Number(body.putts)) || 0));
         const n = q("SELECT COUNT(*) c FROM shots WHERE round_id=? AND user_id=? AND hole=? AND kind='shot' AND deleted=0").get(id, me.id, hole).c;
-        const k = hole - r.startHole;
-        if (k >= 0 && k < r.holes && n + putts >= 1) {
+        if (n + putts >= 1) {
           const mine = r.scores.find((x) => x.userId === me.id)?.strokes || [];
           const strokes = Array.from({ length: Math.max(mine.length, k + 1) }, (_, i) => mine[i] ?? null);
           strokes[k] = Math.min(20, n + putts);
@@ -291,22 +330,23 @@ async function handle(req, res, url, me, body, { send, bad, readBody }) {
 
   if (seg[1] === 'shots') {
     if (p === '/api/shots/stats' && m === 'GET') return send(res, 200, clubStats(me.id));
-    const s = q('SELECT * FROM shots WHERE id=? AND deleted=0').get(id);
+    // By the server's number, or by the phone's own name for a mark it sent a moment ago.
+    const s = /^\d+$/.test(seg[2]) ? q('SELECT * FROM shots WHERE id=? AND deleted=0').get(id) : q('SELECT * FROM shots WHERE user_id=? AND cid=? AND deleted=0').get(me.id, String(seg[2]));
     if (!s) return bad('That shot is gone', 404);
     if (s.user_id !== me.id) return bad('Only your own shots', 403);
     if (m === 'PUT') {
-      q('UPDATE shots SET club=?, note=? WHERE id=?').run(String(body.club ?? s.club ?? '').slice(0, 12), String(body.note ?? s.note ?? '').slice(0, 200), id);
-      return send(res, 200, { shot: shotRow(q('SELECT * FROM shots WHERE id=?').get(id)) });
+      q('UPDATE shots SET club=?, note=? WHERE id=?').run(String(body.club ?? s.club ?? '').slice(0, 12), String(body.note ?? s.note ?? '').slice(0, 200), s.id);
+      return send(res, 200, { shot: shotRow(q('SELECT * FROM shots WHERE id=?').get(s.id)) });
     }
-    if (m === 'DELETE') { q('UPDATE shots SET deleted=1 WHERE id=?').run(id); return send(res, 200, { ok: true }); }
+    if (m === 'DELETE') { q('UPDATE shots SET deleted=1 WHERE id=?').run(s.id); return send(res, 200, { ok: true }); }
     if (m === 'POST' && seg[3] === 'photo') {
       const data = String(body.data || '');
       const mt = data.match(/^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/);
       if (!mt) return bad('Photo must be a JPEG');
       const buf = Buffer.from(mt[1], 'base64');
       if (buf.length > 4e6 || buf[0] !== 0xff || buf[1] !== 0xd8) return bad('Photo too large or not a JPEG');
-      fs.writeFileSync(path.join(PHOTOS, `${id}.jpg`), buf);
-      q('UPDATE shots SET photo=1 WHERE id=?').run(id);
+      fs.writeFileSync(path.join(PHOTOS, `${s.id}.jpg`), buf);
+      q('UPDATE shots SET photo=1 WHERE id=?').run(s.id);
       return send(res, 200, { ok: true });
     }
   }
@@ -370,4 +410,4 @@ function stateFor(me) {
   return { gear, clubs: clubs?.length ? clubs : DEFAULT_CLUBS, gearKinds: KINDS, brands: BRANDS.brands, support: Object.fromEntries(gear.map((g) => [g.id, supportFor(g.brand)])) };
 }
 
-module.exports = { handle, stateFor, measureHole, holesFromOsm, clubStats, supportFor, holeHistory, DEFAULT_CLUBS, KINDS };
+module.exports = { handle, stateFor, trackedHoles, moveShots, measureHole, holesFromOsm, clubStats, supportFor, holeHistory, DEFAULT_CLUBS, KINDS };
